@@ -351,6 +351,15 @@ ok('no color by default', movie.color === null, movie.color);
 await call(eventById, { method: 'DELETE', token, query: { id: r.body.id } });
 await call(eventById, { method: 'DELETE', token, query: { id: colored } });
 
+/* 제목만 고쳐 보내도 시간·끝 날짜는 그대로, 보낸 null 은 비우기 */
+r = await call(eventsCreate, { method: 'POST', token, body: { title: '긴 일정', date: '2026-08-12', endDate: '2026-08-13', time: '09:00', endTime: '10:00' } });
+const timed = r.body.id;
+r = await call(eventById, { method: 'PATCH', token, query: { id: timed }, body: { title: '긴 일정 (변경)' } });
+ok('a partial edit keeps time and end date', r.body.time === '09:00' && r.body.endTime === '10:00' && r.body.endDate === '2026-08-13', r.body);
+r = await call(eventById, { method: 'PATCH', token, query: { id: timed }, body: { time: null, endDate: null } });
+ok('null clears time and end date', r.body.time === null && r.body.endTime === null && r.body.endDate === null, r.body);
+await call(eventById, { method: 'DELETE', token, query: { id: timed } });
+
 r = await call(eventsCreate, { method: 'POST', token, body: { title: 'a'.repeat(200), date: '2026-08-10' } });
 ok('long title clipped to 80', r.body.title.length === 80);
 await call(eventById, { method: 'DELETE', token, query: { id: r.body.id } });
@@ -1919,6 +1928,10 @@ ok('zones west of UTC read the earlier day',
     .map((p) => p.replaceAll('\\', '/'))
     .filter((p) => p.endsWith('.js') && !p.split('/').some((part) => part.startsWith('_')));
   ok('the deploy stays within 12 functions', functions.length <= 12, `${functions.length}: ${functions.join(', ')}`);
+
+  const { headers: sent = [] } = JSON.parse(fs.readFileSync('vercel.json', 'utf8'));
+  const all = (sent.find((h) => h.source === '/(.*)')?.headers || []).map((h) => h.key);
+  ok('every page carries the basic security headers', ['X-Content-Type-Options', 'X-Frame-Options', 'Referrer-Policy', 'Permissions-Policy'].every((k) => all.includes(k)), all.join());
 
   const { rewrites = [] } = JSON.parse(fs.readFileSync('vercel.json', 'utf8'));
   const routed = (path) => rewrites.some(({ source, destination }) => {
