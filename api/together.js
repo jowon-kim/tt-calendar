@@ -199,12 +199,18 @@ export default guard(async (req, res) => {
   if (input.action === 'answer') {
     const text = String(input.text ?? '').trim().slice(0, 1000);
     if (!text) throw new ValidationError('error.answerRequired');
-    await sql`insert into answers (couple_id, qday, member, text) values (${coupleId}, ${day}, ${slot}, ${text})
+    // 화면이 보여 준 질문의 날짜에 답을 답니다. 자정 전에 열어 둔 화면이 있어 어제까지 받고,
+    // 날짜를 안 보내는 옛 화면은 오늘로 둡니다
+    const asked = input.day || day;
+    const yesterday = new Date(Date.parse(day) - 86400000).toISOString().slice(0, 10);
+    if (asked !== day && asked !== yesterday) throw new ValidationError('error.badDate');
+    await sql`insert into answers (couple_id, qday, member, text) values (${coupleId}, ${asked}, ${slot}, ${text})
       on conflict (couple_id, qday, member) do update set text = excluded.text`;
     const s = await state();
-    if (!s.question.theyAnswered) {
+    const [theirs] = await sql`select 1 from answers where couple_id = ${coupleId} and qday = ${asked} and member = ${other(slot)}`;
+    if (!theirs) {
       const name = settings.names?.[slot] || '';
-      await notifyAll(coupleId, { title: '💬', body: `${name} ✓ ${questionFor(day, settings.locale)}` }, `answer-${day}`, { except: slot, question: true });
+      await notifyAll(coupleId, { title: '💬', body: `${name} ✓ ${questionFor(asked, settings.locale)}` }, `answer-${asked}`, { except: slot, question: true });
     }
     return res.status(200).json(s);
   }

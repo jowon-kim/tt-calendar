@@ -2002,5 +2002,26 @@ ok('zones west of UTC read the earlier day',
   ok('push: one seat keeps at most 20 devices, including the one just registered', subs.length === 20 && subs.includes('audit-device-token-0005'), subs.length);
 }
 
+/* ── 윤년 반복, 자정을 걸친 답 ── */
+{
+  const { listEventsOn, insertEvent } = await import('./lib/store.js');
+  const { default: together } = await import('./api/together.js');
+  const res = await call(signup, { method: 'POST', body: { username: 'audit_leap', password: PW } });
+  const tok = /diary_session=([^;]+)/.exec(res.headers['Set-Cookie'])[1];
+  const { id } = (await pg.query("select id from users where username = 'audit_leap'")).rows[0];
+  const cid = (await pg.query('select couple_id from couple_members where user_id = $1', [id])).rows[0].couple_id;
+  await insertEvent(cid, { title: 'leap', date: '2024-02-29', endDate: null, time: null, endTime: null, memo: '', owner: 'both', repeat: 'yearly', color: null });
+  const n = async (d) => (await listEventsOn(cid, d)).length;
+  const got = [await n('2027-03-01'), await n('2028-02-29'), await n('2028-03-01'), await n('2027-02-28')];
+  ok('a 29 February yearly event rings on 1 March in other years, as the calendar shows it', got.join() === '1,1,0,0', got.join());
+
+  const day = (ago) => new Intl.DateTimeFormat('en-CA', { timeZone: 'UTC' }).format(new Date(Date.now() - ago * 86400000));
+  await call(together, { method: 'POST', token: tok, body: { action: 'answer', text: 'late', day: day(1) } });
+  const stored = (await pg.query("select to_char(qday,'YYYY-MM-DD') as d from answers where couple_id = $1", [cid])).rows.map((x) => x.d);
+  ok('an answer written before midnight stays with the question it answered', stored.join() === day(1), stored.join());
+  r = await call(together, { method: 'POST', token: tok, body: { action: 'answer', text: 'x', day: day(9) } });
+  ok('an answer for a long-gone day is refused', r.status === 400, r);
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

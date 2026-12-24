@@ -1332,6 +1332,7 @@ function bindDatePicker() {
 
 /* ── 일정 쓰기 ───────────────────────────── */
 function openEditor(event, date) {
+  state.editorOpened = (state.editorOpened || 0) + 1;
   state.editing = event || null;
   $('editor-title').textContent = t(event ? 'editor.edit' : 'editor.new');
   $('editor-error').textContent = '';
@@ -1443,6 +1444,7 @@ async function saveEvent(e) {
   } else {
     state.events.push(draft);
   }
+  const opened = state.editorOpened;
   $('editor').close();
   toast(t(editing ? 'toast.edited' : 'toast.saved'));
   if (state.picked) openSheet(state.picked); else render();
@@ -1458,6 +1460,14 @@ async function saveEvent(e) {
   } catch (err) {
     if (before) state.events = before; else state.events = state.events.filter((x) => x.id !== draft.id);
     toast(err.message || t('error.saveFailed'));
+    if (state.picked) openSheet(state.picked); else render();
+    // 적은 것이 사라지지 않게 수정 창을 그대로 다시 엽니다. 그새 다른 일정을 열었으면 그냥 둡니다
+    if (state.editorOpened === opened && !$('editor').open) {
+      state.editing = editing;
+      $('editor-error').textContent = err.message || t('error.saveFailed');
+      $('editor').showModal();
+    }
+    return;
   }
   if (state.picked) openSheet(state.picked); else render();
 }
@@ -1741,6 +1751,19 @@ function renderPhotos() {
   renderPhotoNote();
 }
 
+/** webp 로 만들고, 못 만드는 브라우저(iOS 사파리)는 png 를 돌려주므로 jpeg 로 다시 만듭니다.
+    png 는 몇 MB가 되어 서버 한도를 넘어요. 투명한 곳은 jpeg 에서 검게 되니 흰색을 깔아 둡니다 */
+const photoBlob = (canvas, quality) => new Promise((resolve) => {
+  canvas.toBlob((blob) => {
+    if (blob?.type === 'image/webp') { resolve(blob); return; }
+    const g = canvas.getContext('2d');
+    g.globalCompositeOperation = 'destination-over';
+    g.fillStyle = '#fff';
+    g.fillRect(0, 0, canvas.width, canvas.height);
+    canvas.toBlob(resolve, 'image/jpeg', quality);
+  }, 'image/webp', quality);
+});
+
 /**
  * 폰 사진은 몇 MB씩 되니 보내기 전에 256px 정사각으로 줄입니다.
  * 가운데를 잘라내서 얼굴이 남게 하고, 결과는 10KB 안팎이 됩니다.
@@ -1757,9 +1780,7 @@ function shrink(file) {
       canvas.width = canvas.height = size;
       canvas.getContext('2d').drawImage(
         img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, size, size);
-      // webp를 못 만드는 브라우저는 png로 돌려주는데, 그것도 받아줍니다
-      canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error(t('error.photoResize'))),
-        'image/webp', 0.85);
+      photoBlob(canvas, 0.85).then((blob) => blob ? resolve(blob) : reject(new Error(t('error.photoResize'))));
     };
     img.onerror = () => { URL.revokeObjectURL(url); reject(new Error(t('error.photoRead'))); };
     img.src = url;

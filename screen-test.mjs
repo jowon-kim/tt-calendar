@@ -1158,5 +1158,24 @@ ok('and is left alone', savedLocale().length === 0, fetches);
   const bare = readFileSync('public/together.js', 'utf8').match(/type="date"/g).length;
   ok('date inputs go through dateField', bare === 1, `${bare} found`);
 }
+/* ── 12/24 점검: 저장 실패, webp 를 못 만드는 브라우저, 질문의 날짜 ── */
+{
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: false, status: 500, json: async () => ({ error: 'error.requestFailed' }) });
+  run(`state.picked = null; state.events = []; openEditor(null, '2026-09-20')`);
+  $('f-title').value = 'keep me';
+  $('editor-form').dispatchEvent({ type: 'submit' });
+  await sleep(30);
+  ok('a failed save brings the editor back with what was typed', $('editor').open && $('f-title').value === 'keep me' && run('state.events.length') === 0 && !!$('editor-error').textContent, [$('editor').open, $('f-title').value]);
+  run(`$('editor').close()`);
+  globalThis.fetch = realFetch;
+
+  const ctx = { fillRect() {} };
+  globalThis.__canvas = { width: 1, height: 1, getContext: () => ctx, toBlob: (done, type) => done({ type: type === 'image/jpeg' ? type : 'image/png' }) };
+  const made = run(`typeof photoBlob === 'function'`) ? (await run(`photoBlob(__canvas, 0.8)`)).type : 'missing';
+  ok('a browser that cannot make webp sends jpeg, not png', made === 'image/jpeg', made);
+  ok('the answer form says which day it answers', /data-form="answer" data-day=/.test(readFileSync('public/together.js', 'utf8')));
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

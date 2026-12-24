@@ -438,7 +438,7 @@
     const memories = items('diary').filter((i) => i.day === `${Number(q.day.slice(0, 4)) - 1}${q.day.slice(4)}`);
     const other = me() === 'a' ? 'b' : 'a';
     const bubble = (slot, text, side) => `<div class="tg-bubble ${side} ${slot}"><b>${esc(nameFor(slot))}</b><p>${esc(text)}</p></div>`;
-    const answerForm = (value = '') => `<form class="tg-answer" data-form="answer">
+    const answerForm = (value = '') => `<form class="tg-answer" data-form="answer" data-day="${q.day}">
         <textarea name="text" rows="3" required maxlength="1000" placeholder="${T.answerPlaceholder}">${esc(value)}</textarea>
         <button class="btn btn-solid">${value ? T.save : T.answer}</button></form>`;
     let answers;
@@ -646,7 +646,7 @@
         if (busy) return;
         const v = Object.fromEntries(new FormData(f));
         const kind = f.dataset.form;
-        if (kind === 'answer') return save(call('POST', { action: 'answer', text: v.text }), () => { editing = null; });
+        if (kind === 'answer') return save(call('POST', { action: 'answer', text: v.text, day: f.dataset.day }), () => { editing = null; });
         if (kind === 'item') {
           return item({ kind: f.dataset.kind, title: v.title, memo: v.memo || '', amount: v.amount, day: v.day, rating: v.rating ? Number(v.rating) : undefined },
             () => { if (f.dataset.kind === 'ledger' && v.day) month = v.day.slice(0, 7); });
@@ -678,10 +678,10 @@
     const k = Math.min(1, 1280 / Math.max(img.width, img.height));
     const c = Object.assign(document.createElement('canvas'), { width: Math.round(img.width * k), height: Math.round(img.height * k) });
     c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-    const url = c.toDataURL('image/webp', 0.82);
-    const mime = url.startsWith('data:image/webp') ? 'image/webp' : 'image/png';
+    const blob = await photoBlob(c, 0.82);
+    if (!blob) throw new Error('upload');
     const r = await fetch('/api/photos', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mime, data: url.split(',')[1], purpose: 'diary' }) });
+      body: JSON.stringify({ mime: blob.type, data: await asBase64(blob), purpose: 'diary' }) });
     if (!r.ok) throw new Error('upload');
     return (await r.json()).id;
   }
