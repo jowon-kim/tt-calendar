@@ -1177,5 +1177,80 @@ ok('and is left alone', savedLocale().length === 0, fetches);
   ok('the answer form says which day it answers', /data-form="answer" data-day=/.test(readFileSync('public/together.js', 'utf8')));
 }
 
+/* ── 12/24 점검 2차: 알림 끄기, 자정, 다시 저장, 그리기와 지우기 ── */
+{
+  const realFetch = globalThis.fetch;
+
+  /* 알림을 끈 기기는 앱을 다시 열어도 다시 걸지 않습니다 */
+  let subscribed = 0;
+  const worker = { pushManager: { getSubscription: async () => null, subscribe: async () => { subscribed++; return { endpoint: 'e', toJSON: () => ({}), unsubscribe: async () => {} }; } } };
+  navigator.serviceWorker = { register: async () => {}, ready: Promise.resolve(worker) };
+  globalThis.PushManager = class {};
+  globalThis.Notification = { permission: 'granted', requestPermission: async () => 'granted' };
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ publicKey: 'AAAA' }) });
+  run(`pushSub = { endpoint: 'old', unsubscribe: async () => {} }`);
+  await run('togglePush()');
+  await run('syncPush()');
+  ok('notifications turned off stay off when the app is opened again', subscribed === 0 && run('pushSub') === null, subscribed);
+  await run('togglePush()');
+  run('pushSub = null');
+  await run('syncPush()');
+  ok('turned on again, an expired subscription is renewed', subscribed === 2, subscribed);
+  run('pushSub = null');
+  delete navigator.serviceWorker;
+  delete globalThis.PushManager;
+  delete globalThis.Notification;
+  globalThis.fetch = realFetch;
+
+  /* 켜 둔 채 자정이 지나면 오늘이 따라갑니다 */
+  const real = run('TODAY');
+  const rolled = attempt(`TODAY = '2000-01-01'; rollDay()`);
+  ok('today moves on after midnight without reopening', !rolled && run('TODAY') === real, rolled || run('TODAY'));
+
+  /* 저장은 됐는데 응답을 못 받은 일정 — 다시 저장해도 같은 id */
+  const sent = [];
+  globalThis.fetch = async (url, init = {}) => { if (init.method === 'POST' && url === '/api/events') sent.push(JSON.parse(init.body).id); throw new Error('lost'); };
+  run(`state.picked = null; state.events = []; openEditor(null, '2026-09-20')`);
+  $('f-title').value = 'once';
+  $('editor-form').dispatchEvent({ type: 'submit' });
+  await sleep(30);
+  $('editor-form').dispatchEvent({ type: 'submit' });
+  await sleep(30);
+  ok('saving again after a lost reply sends the same id', sent.length === 2 && !!sent[0] && sent[0] === sent[1], sent);
+  run(`$('editor').close(); openEditor(null, '2026-09-20')`);
+  $('f-title').value = 'another';
+  $('editor-form').dispatchEvent({ type: 'submit' });
+  await sleep(30);
+  ok('a new event gets its own id', sent.length === 3 && !!sent[2] && sent[2] !== sent[0], sent);
+  run(`$('editor').close()`);
+  globalThis.fetch = realFetch;
+
+  /* "우리" 탭: 지우기는 되돌릴 시간이 지난 뒤에 보냅니다 */
+  if (typeof window.tgLater !== 'function') ok('Us tab: undo before the delete is sent', false, 'missing');
+  else {
+    const log = [];
+    const later = window.tgLater(async (id) => log.push(id), 20);
+    later.add('x'); later.undo(); await sleep(40);
+    ok('Us tab: undo before the delete is sent', !log.length && later.waiting() === null, log);
+    later.add('y'); later.add('z'); await sleep(40);
+    ok('Us tab: an earlier delete still goes out', log.join() === 'y,z', log);
+  }
+
+  /* "우리" 탭: 다시 그려도 적던 칸은 그대로 */
+  if (typeof window.tgRedraw !== 'function') ok('Us tab: redrawing keeps the form being typed in', false, 'missing');
+  else {
+    const form = (value) => {
+      const f = { dataset: { form: 'answer' }, contains: () => false, elements: [{ type: 'textarea', value, defaultValue: '' }] };
+      f.replaceWith = (other) => { f.by = other; };
+      return f;
+    };
+    const typed = form('half written');
+    const fresh = form('');
+    let forms = [typed];
+    window.tgRedraw({ querySelectorAll: () => forms, contains: () => false, set innerHTML(v) { forms = [fresh]; } }, 'new');
+    ok('Us tab: redrawing keeps the form being typed in', fresh.by === typed);
+  }
+}
+
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

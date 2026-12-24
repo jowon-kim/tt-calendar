@@ -191,9 +191,17 @@ export default guard(async (req, res) => {
   if (input.action === 'item') {
     const p = cleanItem(input);
     await checkPhoto(coupleId, p.photoId);
-    await sql`insert into items (couple_id, kind, title, memo, done, amount, day, lat, lng, photo_id, rating, member)
-      values (${coupleId}, ${p.kind}, ${p.title ?? ''}, ${p.memo ?? ''}, ${p.done ?? false}, ${p.amount ?? null},
-              ${p.day ?? null}, ${p.lat ?? null}, ${p.lng ?? null}, ${p.photoId ?? null}, ${p.rating ?? null}, ${slot})`;
+    // 화면이 정한 id 로 다시 보낸 것은 한 줄로. 고치는 것은 같은 달력의 줄뿐이고, 남이 쓰는 id 면 새 id 로 적습니다
+    const add = (id) => sql`insert into items (id, couple_id, kind, title, memo, done, amount, day, lat, lng, photo_id, rating, member)
+      values (coalesce(${id}::uuid, gen_random_uuid()), ${coupleId}, ${p.kind}, ${p.title ?? ''}, ${p.memo ?? ''}, ${p.done ?? false}, ${p.amount ?? null},
+              ${p.day ?? null}, ${p.lat ?? null}, ${p.lng ?? null}, ${p.photoId ?? null}, ${p.rating ?? null}, ${slot})
+      on conflict (id) do update set photo_id = excluded.photo_id
+        where items.couple_id = excluded.couple_id
+      returning id`;
+    const id = UUID.test(String(input.id)) ? input.id : null;
+    const [before] = id ? await sql`select photo_id as "photoId" from items where couple_id = ${coupleId} and id = ${id}` : [];
+    if (!(await add(id)).length) await add(null);
+    if (before?.photoId && before.photoId !== (p.photoId ?? null)) await dropReplaced(coupleId, before.photoId);
     return res.status(201).json(await state());
   }
   if (input.action === 'answer') {

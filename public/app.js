@@ -9,7 +9,11 @@ const parse = (s) => { const [y, m, d] = s.split('-').map(Number); return new Da
 const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
 const diffDays = (a, b) => Math.round((parse(b) - parse(a)) / 86400000);
 const shortDate = (s) => { const d = parse(s); return `${d.getMonth() + 1}.${d.getDate()}`; }; // "9.15"
-const TODAY = ymd(new Date());
+let TODAY = ymd(new Date());   // 켜 둔 채 자정이 지나면 rollDay() 가 옮깁니다
+
+/** 저장할 것의 id 를 화면이 먼저 정합니다 — 서버엔 닿았는데 답을 못 받아 다시 보내도 한 줄만 남게 */
+const newId = () => globalThis.crypto?.randomUUID?.() || 'xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx'
+  .replace(/x/g, () => Math.floor(Math.random() * 16).toString(16));
 
 /* 기본 아이콘 (owner별 색은 부모 클래스가 배경으로) */
 /* ── 달력 사진 ───────────────────────────── */
@@ -1334,6 +1338,7 @@ function bindDatePicker() {
 function openEditor(event, date) {
   state.editorOpened = (state.editorOpened || 0) + 1;
   state.editing = event || null;
+  state.newId = newId(); // 새 일정의 id — 저장에 실패해 다시 여는 창은 같은 것을 씁니다
   $('editor-title').textContent = t(event ? 'editor.edit' : 'editor.new');
   $('editor-error').textContent = '';
   $('f-title').value = event?.title || '';
@@ -1436,14 +1441,15 @@ async function saveEvent(e) {
   const before = editing ? state.events.map((x) => x) : null;
   const draft = editing
     ? { ...editing, ...payload }
-    : { ...payload, id: 'draft-' + Date.now(), createdAt: new Date().toISOString() };
+    : { ...payload, id: state.newId, createdAt: new Date().toISOString() };
 
   if (editing) {
     const at = state.events.findIndex((x) => x.id === editing.id);
     if (at !== -1) state.events[at] = draft; else state.events.push(draft);
   } else {
-    state.events.push(draft);
+    state.events = [...state.events.filter((x) => x.id !== draft.id), draft];
   }
+  const sentId = state.newId;
   const opened = state.editorOpened;
   $('editor').close();
   toast(t(editing ? 'toast.edited' : 'toast.saved'));
@@ -1452,9 +1458,9 @@ async function saveEvent(e) {
   try {
     const saved = editing
       ? await api.call('PATCH', `/api/events/${editing.id}`, payload)
-      : await api.call('POST', '/api/events', payload);
+      : await api.call('POST', '/api/events', { ...payload, id: sentId });
     // 서버가 준 진짜 값(id·시각)으로 갈아끼웁니다
-    const at = state.events.findIndex((x) => x.id === draft.id);
+    const at = state.events.findIndex((x) => x.id === draft.id || x.id === saved.id);
     if (at !== -1) state.events[at] = saved; else state.events.push(saved);
     rememberState();
   } catch (err) {
@@ -1849,6 +1855,7 @@ function afterPhotoChange(message) {
 
 /* 이 기기의 구독. 켜져 있으면 객체, 꺼져 있으면 null. */
 let pushSub = null;
+const PUSH_OFF = 'diary_push_off'; // 이 기기에서 껐다 — 앱을 다시 열어도 스스로 걸지 않습니다
 let pushQuestions = true; // 이 기기로 오늘의 질문 알림을 받는지 — 서버가 알려준 값
 
 const pushable = () =>
@@ -1935,7 +1942,7 @@ async function syncAppPush() {
   try {
     const push = await nativePush();
     appPermission = (await push.checkPermissions()).receive;
-    if (appPermission === 'granted') await registerApp();
+    if (appPermission === 'granted' && localStorage.getItem(PUSH_OFF) !== '1') await registerApp();
   } catch { /* 알림이 안 갈 뿐이라 조용히 넘어갑니다 */ }
   renderPush();
 }
@@ -1948,6 +1955,7 @@ async function subscribeApp() {
     return;
   }
   await registerApp();
+  localStorage.removeItem(PUSH_OFF);
   toast(t('push.turnedOn'));
 }
 
@@ -1958,7 +1966,7 @@ async function subscribeApp() {
 async function syncPush() {
   if (inApp()) return syncAppPush();
   try {
-    if (pushable() && Notification.permission === 'granted') {
+    if (pushable() && Notification.permission === 'granted' && localStorage.getItem(PUSH_OFF) !== '1') {
       const worker = await pushWorker();
       pushSub = await worker.pushManager.getSubscription();
 
@@ -2021,6 +2029,7 @@ async function subscribePush() {
   });
   pushQuestions = (await api.call('POST', '/api/push', { subscription: sub.toJSON() }))?.questions !== false;
   pushSub = sub;
+  localStorage.removeItem(PUSH_OFF);
   toast(t('push.turnedOn'));
 }
 
@@ -2031,6 +2040,7 @@ async function togglePush() {
     try {
       if (pushSub) {
         const { endpoint } = pushSub;
+        localStorage.setItem(PUSH_OFF, '1');
         await pushSub.unsubscribe().catch(() => {}); // 브라우저 쪽이 실패해도 서버는 지웁니다
         await api.call('DELETE', `/api/push?endpoint=${encodeURIComponent(endpoint)}`);
         pushSub = null;
@@ -2333,6 +2343,9 @@ function signOut() {
 
 /** 로그아웃 버튼. 이 기기 알림도 서버에서 끕니다 — 넘겨준 폰이 계속 울리면 곤란하니까요. */
 async function logOut() {
+  // 되돌리기를 기다리던 지우기는 로그인이 살아 있을 때 먼저 보냅니다
+  await sendDelete();
+  await window.tgFlush?.();
   const endpoint = pushSub?.endpoint;
   await pushSub?.unsubscribe().catch(() => {});
   pushSub = null;
@@ -3237,6 +3250,7 @@ async function sync(force = false) {
   syncing = true;
   try {
     const data = await api.call('GET', '/api/state');
+    if (!signedIn()) return; // 받는 사이에 로그아웃했으면 버립니다
     // 되돌리기를 기다리는 일정은 서버엔 아직 있지만 화면에선 지운 것 — 다시 그리지 않습니다
     if (pendingDelete) data.events = data.events.filter((x) => x.id !== pendingDelete.event.id);
     const changed =
@@ -3263,6 +3277,23 @@ async function sync(force = false) {
 }
 
 setInterval(() => sync(), 120000);
+
+/** 켜 둔 채 날짜가 바뀌면 "오늘"을 옮기고 다시 그립니다 */
+function rollDay() {
+  const now = ymd(new Date());
+  if (now === TODAY) return;
+  const was = parse(TODAY);
+  TODAY = now;
+  // 이번 달을 보고 있었으면 달이 바뀔 때 따라갑니다
+  if (!state.picked && state.cursor.getFullYear() === was.getFullYear() && state.cursor.getMonth() === was.getMonth()) {
+    state.cursor = new Date(new Date().getFullYear(), new Date().getMonth(), 1);
+  }
+  state.picked ? openSheet(state.picked) : render();
+  window.tgNewDay?.();
+}
+setInterval(rollDay, 60000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) rollDay(); });
+window.addEventListener('focus', rollDay);
 document.addEventListener('visibilitychange', () => {
   // 아이폰 홈 화면 앱은 떠날 때 pagehide가 안 올 수 있어서, 숨겨질 때 기다리던 지우기를 보내 둡니다
   if (document.hidden) { sendDelete({ leaving: true }); return; }

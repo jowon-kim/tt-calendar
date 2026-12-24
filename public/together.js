@@ -5,6 +5,37 @@
    문구는 언어팩 9개의 together.* — 그릴 때마다 읽어서, 서버가 정한 언어로 바뀌어도 따라갑니다.
    app.js 의 state · nameOf · toast 를 빌려 씁니다 (같은 전역). */
 (() => {
+  /* 다시 그릴 때 적던 칸(손댔거나 커서가 있는 form)은 옛 것을 그대로 옮겨 심습니다 — 글·사진·커서가 남게 */
+  const formKey = (f) => [f.dataset.form, f.dataset.kind, f.dataset.id].join('|');
+  const dirty = (x) => (x.type === 'file' ? x.files?.length > 0
+    : x.type === 'checkbox' || x.type === 'radio' ? x.checked !== x.defaultChecked
+      : x.defaultValue !== undefined && x.value !== x.defaultValue);
+  window.tgRedraw = (el, html) => {
+    const focused = document.activeElement;
+    const forms = () => [...el.querySelectorAll('form[data-form]')];
+    const typing = /^(INPUT|TEXTAREA)$/.test(focused?.tagName);
+    const kept = forms().filter((f) => !f.saved && ((typing && f.contains(focused)) || [...f.elements].some(dirty)));
+    el.innerHTML = html;
+    for (const old of kept) forms().find((f) => formKey(f) === formKey(old))?.replaceWith(old);
+    if (focused && el.contains(focused)) focused.focus({ preventScroll: true });
+  };
+  /* 지우기는 되돌리기 시간이 지난 뒤에 서버로 — 되돌리면 사진·적은 사람이 처음 그대로입니다. 하나씩만 기다립니다 */
+  window.tgLater = (send, ms) => {
+    let waiting = null, timer = 0;
+    const flush = async (...args) => {
+      const id = waiting;
+      if (id === null) return;
+      waiting = null;
+      clearTimeout(timer);
+      await send(id, ...args);
+    };
+    return {
+      waiting: () => waiting,
+      add(id) { flush(); waiting = id; timer = setTimeout(flush, ms); },
+      undo() { waiting = null; clearTimeout(timer); },
+      flush,
+    };
+  };
   if (!document.body || !document.body.appendChild) return;  // screen-test.mjs 의 가짜 DOM 에는 body 가 없다
   const tr = (k, vars) => (window.t ? window.t('together.' + k, vars) : k);
   const T = new Proxy({}, { get: (_, k) => tr(k) });
@@ -52,7 +83,9 @@
   let map = null, watch = null, lastSent = 0, fitted = false, mapMode = 'map';
 
   /* ── 서버 ── */
+  let session = 0; // 로그아웃할 때마다 올립니다 — 앞 로그인의 늦은 답은 버려요
   async function call(method, body, query = '') {
+    const mine = session;
     // 질문 글을 지금 화면 언어로 받게 언어를 같이 보냅니다
     const r = await fetch('/api/together' + (query ? query + '&' : '?') + 'lang=' + encodeURIComponent(locale()), {
       method, credentials: 'same-origin',
@@ -60,9 +93,27 @@
     });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw Object.assign(new Error(j.error || r.status), { status: r.status, code: j.error });
+    if (mine !== session) throw new Error('signed out');
+    // 되돌리기를 기다리는 것은 서버엔 아직 있어도 화면에는 없습니다
+    if (j.items && later.waiting() !== null) j.items = j.items.filter((i) => i.id !== later.waiting());
     data = j;
     return j;
   }
+  const later = window.tgLater(async (id, leaving) => {
+    const url = '/api/together?id=' + encodeURIComponent(id);
+    if (leaving) { fetch(url, { method: 'DELETE', credentials: 'same-origin', keepalive: true }).catch(() => {}); return; }
+    try {
+      await call('DELETE', null, '?id=' + encodeURIComponent(id));
+    } catch {
+      say(T.error);
+      await call('GET').catch(() => {}); // 못 지웠으면 도로 보여 줍니다
+    }
+    render();
+  }, 5000);
+  window.tgFlush = () => later.flush();
+  addEventListener('pagehide', () => later.flush(true));
+  document.addEventListener('visibilitychange', () => { if (document.hidden) later.flush(true); });
+  window.tgNewDay = () => { month = null; if (!root.hidden) open(); else refresh(true); };
   /** 저장 하나 — 도는 동안 버튼을 막고, 실패하면 토스트로 알리고 그대로 둡니다 */
   async function save(promise, done) {
     busy = true;
@@ -81,8 +132,32 @@
     }
   }
   const item = (b, done) => save(call('POST', { action: 'item', ...b }), done);
+  /* 화면에서 새로 적는 것 — 같은 칸에서 같은 내용을 다시 보내면 같은 id 라 두 줄이 안 됩니다.
+     내용을 바꿔 적으면 새 id 입니다 (앞의 것을 덮어쓰지 않게) */
+  const addFrom = (form, b, done) => {
+    const { photoId, ...same } = b;
+    const key = JSON.stringify(same);
+    if (form.dataset.draftKey !== key) { form.dataset.draftKey = key; form.dataset.draft = newId(); }
+    return item({ ...b, id: form.dataset.draft }, () => {
+      delete form.dataset.draftKey;
+      form.reset();
+      form.saved = true; // 다 보낸 칸은 새것으로 갈아 끼웁니다
+      if (done) done();
+    });
+  };
   const patch = (id, b, done) => save(call('PATCH', { action: 'item', id, ...b }), done);
-  const remove = (id) => save(call('DELETE', null, '?id=' + encodeURIComponent(id)));
+  function remove(id) {
+    later.add(id);
+    data.items = data.items.filter((i) => i.id !== id);
+    render();
+    say(T.deleted);
+    if (window.toast) {
+      toast(T.deleted, { label: T.undo, run: () => {
+        later.undo();
+        call('GET').then(render).catch(() => say(T.error));
+      } });
+    }
+  }
 
   /* ── 틀: 앱 아래 탭 [달력 | 우리] 위에 놓이는 한 장 — 위에 제목과 칸 고르기, 가운데 내용 ── */
   const root = document.createElement('section');
@@ -322,7 +397,19 @@
     paintEntry();
   }
   // 로그아웃하면(#app 이 숨으면) 우리 탭도 닫습니다
-  if (appMain) new MutationObserver(() => (appMain.hidden ? close() : refresh())).observe(appMain, { attributes: true, attributeFilter: ['hidden'] });
+  function forget() {
+    session++;
+    later.undo();
+    data = null; lastLoad = 0; month = null; found = null; selected = null; pending = null; pinning = null;
+    editing = null; composing = false; armed = null; fitted = false; tab = 'today';
+    if (preview) URL.revokeObjectURL(preview);
+    preview = null;
+    close();
+    for (const el of [...TABS.map(pane), track, grid, dots]) { el.innerHTML = ''; delete el.dataset.html; }
+    $('img', box).removeAttribute('src');
+    box.hidden = true;
+  }
+  if (appMain) new MutationObserver(() => (appMain.hidden ? forget() : refresh())).observe(appMain, { attributes: true, attributeFilter: ['hidden'] });
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refresh(); });
   // 언어를 바꾸면(i18n.setLocale 이 <html lang> 을 바꿉니다) 질문 글도 그 언어로 바로 다시 받습니다
   new MutationObserver(() => {
@@ -392,7 +479,7 @@
     const el = pane(k);
     if (el.dataset.html === html) return;
     el.dataset.html = html;
-    el.innerHTML = html;
+    window.tgRedraw(el, html);
     wire(el);
   }
 
@@ -424,7 +511,7 @@
   const dateText = (d) => (d ? fmtDay(d, { year: 'numeric', month: 'numeric', day: 'numeric' }) : T.day);
   const dateField = (value, required = false) => `<label class="tg-date"><span>${dateText(value)}</span>${icon('date')}
       <input name="day" type="date" value="${value}" ${required ? 'required' : ''} aria-label="${T.day}"></label>`;
-  /* 지우기는 한 번에 — 실수면 토스트의 "되돌리기". 사진 붙은 일기만은 사진을 되살릴 수 없어서 한 번 더 묻습니다 */
+  /* 지우기는 한 번에 — 실수면 토스트의 "되돌리기". 사진 붙은 일기는 한 번 더 묻습니다 */
   const delBtn = (id, confirm = false) => `<button class="tg-icon-btn ${armed === id ? 'armed' : ''}" type="button" data-del="${id}" ${confirm ? 'data-confirm' : ''} aria-label="${armed === id ? T.confirmDel : T.del}">${armed === id ? `<span>${T.confirmDel}</span>` : icon('trash')}</button>`;
   /** 줄 글씨를 누르면 그 자리에서 고치기 */
   const editable = (i, inner) => `<span class="tg-text" role="button" tabindex="0" data-edit="${i.id}" aria-label="${T.edit}">${inner}</span>`;
@@ -581,14 +668,11 @@
   /* ── 동작 ── */
   function wire(body) {
     body.querySelectorAll('[data-del]').forEach((b) => {
-      b.onclick = async () => {
+      b.onclick = () => {
         const id = b.dataset.del;
         if ('confirm' in b.dataset && armed !== id) { armed = id; clearTimeout(armTimer); armTimer = setTimeout(() => { armed = null; render(); }, 3000); render(); return; }
         armed = null; clearTimeout(armTimer);
-        const gone = data.items.find((i) => i.id === id);
-        if (!(await remove(id)) || !gone) return;
-        // 되돌리기: 같은 내용으로 다시 적습니다 (사진 붙은 일기는 위에서 두 번 물었으니 여기 오지 않습니다)
-        if (window.toast) toast(T.deleted, { label: T.undo, run: () => item(Object.fromEntries(Object.entries(gone).filter(([k]) => ['kind', 'title', 'memo', 'done', 'amount', 'day', 'lat', 'lng', 'rating'].includes(k)))) });
+        remove(id);
       };
     });
     body.querySelectorAll('[data-edit]').forEach((b) => {
@@ -598,7 +682,10 @@
     });
     body.querySelectorAll('[data-rate]').forEach((b) => { b.onclick = () => patch(b.dataset.rate, { rating: Number(b.dataset.v) }); });
     body.querySelectorAll('.tg-date input').forEach((d) => { d.oninput = d.onchange = () => { d.parentNode.querySelector('span').textContent = dateText(d.value); }; });
-    body.querySelectorAll('[data-done]').forEach((c) => { c.onchange = () => patch(c.dataset.done, { done: c.checked }); });
+    body.querySelectorAll('[data-done]').forEach((c) => {
+      // 못 저장했으면 체크도 되돌립니다 — 된 것처럼 보이지 않게
+      c.onchange = async () => { if (!(await patch(c.dataset.done, { done: c.checked }))) c.checked = !c.checked; };
+    });
     body.querySelectorAll('[data-zoom]').forEach((img) => { img.onclick = () => { $('img', box).src = img.src; box.hidden = false; }; });
     body.querySelectorAll('[data-month]').forEach((b) => {
       b.onclick = () => {
@@ -648,7 +735,7 @@
         const kind = f.dataset.form;
         if (kind === 'answer') return save(call('POST', { action: 'answer', text: v.text, day: f.dataset.day }), () => { editing = null; });
         if (kind === 'item') {
-          return item({ kind: f.dataset.kind, title: v.title, memo: v.memo || '', amount: v.amount, day: v.day, rating: v.rating ? Number(v.rating) : undefined },
+          return addFrom(f, { kind: f.dataset.kind, title: v.title, memo: v.memo || '', amount: v.amount, day: v.day, rating: v.rating ? Number(v.rating) : undefined },
             () => { if (f.dataset.kind === 'ledger' && v.day) month = v.day.slice(0, 7); });
         }
         if (kind === 'edit') {
@@ -662,11 +749,14 @@
           const file = f.photo.files[0];
           let photoId;
           if (file) {
-            try { photoId = await upload(file); } catch { say(T.photoFailed); return; }
+            // 저장만 실패해 다시 누르면 올려 둔 사진을 그대로 씁니다
+            try { photoId = f.sentFile === file ? f.sentPhoto : await upload(file); } catch { say(T.photoFailed); return; }
+            f.sentFile = file;
+            f.sentPhoto = photoId;
           }
           const fields = { title: v.title, memo: v.memo, day: v.day, ...(photoId ? { photoId } : {}) };
           const after = () => { composing = false; editing = null; if (preview) URL.revokeObjectURL(preview); preview = null; };
-          return f.dataset.id ? patch(f.dataset.id, fields, after) : item({ kind: 'diary', ...fields }, after);
+          return f.dataset.id ? patch(f.dataset.id, fields, after) : addFrom(f, { kind: 'diary', ...fields }, after);
         }
       };
     });
@@ -891,7 +981,7 @@
   function paintCard() {
     const card = $('.tg-mapcard', mp);
     if (!card) return;
-    card.innerHTML = mapCard();
+    window.tgRedraw(card, mapCard());
     wire(card);
     wireMap();
   }
@@ -921,7 +1011,7 @@
     const list = $('.tg-places', mp);
     list.hidden = mapMode !== 'list';
     const html = mapMode === 'list' ? placesList() : '';
-    if (list.dataset.html !== html) { list.dataset.html = html; list.innerHTML = html; wire(list); }
+    if (list.dataset.html !== html) { list.dataset.html = html; window.tgRedraw(list, html); wire(list); }
     paintCard();
     if (mapMode === 'list') return;
     try { await loadMap(); } catch { say(T.error); return; }
@@ -1057,7 +1147,7 @@
         ev.preventDefault();
         if (busy) return;
         const v = Object.fromEntries(new FormData(form));
-        item({ kind: form.dataset.kind, title: v.title, memo: v.memo || '', rating: v.rating ? Number(v.rating) : undefined, lat: pending.lat, lng: pending.lng }, () => { pending = null; });
+        addFrom(form, { kind: form.dataset.kind, title: v.title, memo: v.memo || '', rating: v.rating ? Number(v.rating) : undefined, lat: pending.lat, lng: pending.lng }, () => { pending = null; });
       };
     }
     const locate = $('[data-act="locate"]', mp);

@@ -2023,5 +2023,31 @@ ok('zones west of UTC read the earlier day',
   ok('an answer for a long-gone day is refused', r.status === 400, r);
 }
 
+/* ── 다시 저장해도 하나, 남의 줄은 그대로 ── */
+{
+  const { default: together } = await import('./api/together.js');
+  const join = async (username) => {
+    const res = await call(signup, { method: 'POST', body: { username, password: PW } });
+    return /diary_session=([^;]+)/.exec(res.headers['Set-Cookie'])[1];
+  };
+  const mine = await join('audit_retry');
+  const theirs = await join('audit_other');
+  const id = '11111111-2222-4333-8444-555555555555';
+  const send = (token, title) => call(eventsCreate, { method: 'POST', token, body: { id, title, date: '2026-12-24' } });
+  const titles = async (table) => (await pg.query(`select title from ${table} where title like 'retry%' order by title`)).rows.map((x) => x.title).join();
+  await send(mine, 'retry one');
+  r = await send(mine, 'retry two');
+  ok('events: saving again with the same id updates the one row', r.status === 201 && r.body.id === id && (await titles('events')) === 'retry two', await titles('events'));
+  r = await send(theirs, 'retry intruder');
+  ok("events: an id another calendar holds never touches its row", r.status === 201 && r.body.id !== id && (await titles('events')) === 'retry intruder,retry two', await titles('events'));
+
+  const item = (token, title) => call(together, { method: 'POST', token, body: { action: 'item', id, kind: 'bucket', title } });
+  await item(mine, 'retry bucket');
+  r = await item(mine, 'retry bucket');
+  ok('together: saving again with the same id keeps one row', r.status === 201 && (await titles('items')) === 'retry bucket', await titles('items'));
+  r = await item(theirs, 'retry stranger');
+  ok("together: an id another calendar holds never touches its row", r.status === 201 && (await titles('items')) === 'retry bucket,retry stranger' && r.body.items.length === 1 && r.body.items[0].id !== id, await titles('items'));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
