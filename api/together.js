@@ -1,6 +1,6 @@
 import { requireSession, body, guard, methodNotAllowed, ValidationError } from '../lib/http.js';
 import { sql } from '../lib/db.js';
-import { getSettings, removePhoto } from '../lib/store.js';
+import { getSettings, findPhoto, removePhoto } from '../lib/store.js';
 import { deletePhotos } from '../lib/blob.js';
 import { notifyAll } from '../lib/push.js';
 import { questionFor } from '../lib/questions.js';
@@ -63,6 +63,22 @@ function cleanItem(input, partial = false) {
   }
   if (!partial && !out.title && out.kind !== 'diary') throw new ValidationError('error.titleRequired');
   return out;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** 항목에 붙이는 사진은 이 달력에 올린 것이어야 합니다 */
+async function checkPhoto(coupleId, id) {
+  if (!id) return;
+  if (!UUID.test(String(id)) || !(await findPhoto(coupleId, id))) throw new ValidationError('error.noSuchPhoto');
+}
+
+/** 다른 것으로 바꿔 단 옛 사진은 치웁니다 — 남겨 두면 안 보이는 채로 일기 사진 한도를 먹어요 */
+async function dropReplaced(coupleId, id) {
+  const used = await sql`select 1 from items where couple_id = ${coupleId} and photo_id = ${id}`;
+  if (used.length) return;
+  const blobPath = await removePhoto(coupleId, id);
+  if (blobPath) await deletePhotos([blobPath]).catch((e) => console.error('could not delete the photo file', e.message));
 }
 
 async function listItems(coupleId) {
@@ -154,8 +170,9 @@ export default guard(async (req, res) => {
   const input = body(req);
   if (req.method === 'PATCH' && input.action === 'item') {
     const p = cleanItem(input, true);
-    const [row] = await sql`select id from items where couple_id = ${coupleId} and id = ${input.id}`;
+    const [row] = await sql`select id, photo_id as "photoId" from items where couple_id = ${coupleId} and id = ${input.id}`;
     if (!row) return res.status(404).json({ error: 'error.notFound' });
+    await checkPhoto(coupleId, p.photoId);
     await sql`update items set
       title = coalesce(${p.title ?? null}, title), memo = coalesce(${p.memo ?? null}, memo),
       done = coalesce(${p.done ?? null}, done),
@@ -166,12 +183,14 @@ export default guard(async (req, res) => {
       photo_id = case when ${'photoId' in p} then ${p.photoId ?? null}::uuid else photo_id end,
       rating = case when ${'rating' in p} then ${p.rating ?? null}::smallint else rating end
       where couple_id = ${coupleId} and id = ${input.id}`;
+    if ('photoId' in p && row.photoId && row.photoId !== p.photoId) await dropReplaced(coupleId, row.photoId);
     return res.status(200).json(await state());
   }
   if (req.method !== 'POST') return methodNotAllowed(res, ['GET', 'POST', 'PATCH', 'DELETE']);
 
   if (input.action === 'item') {
     const p = cleanItem(input);
+    await checkPhoto(coupleId, p.photoId);
     await sql`insert into items (couple_id, kind, title, memo, done, amount, day, lat, lng, photo_id, rating, member)
       values (${coupleId}, ${p.kind}, ${p.title ?? ''}, ${p.memo ?? ''}, ${p.done ?? false}, ${p.amount ?? null},
               ${p.day ?? null}, ${p.lat ?? null}, ${p.lng ?? null}, ${p.photoId ?? null}, ${p.rating ?? null}, ${slot})`;

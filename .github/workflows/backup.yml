@@ -17,6 +17,10 @@ on:
     - cron: '0 18 * * *' # 한국 시각 새벽 3시
   workflow_dispatch:
 
+# The job only needs to read the code
+permissions:
+  contents: read
+
 jobs:
   dump:
     runs-on: ubuntu-latest

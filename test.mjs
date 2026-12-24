@@ -1954,5 +1954,53 @@ ok('zones west of UTC read the earlier day',
   process.env.PASSWORD_SIGNIN = 'on';
 }
 
+/* ── 12/24 보안·데이터 점검 ── */
+{
+  const { default: together } = await import('./api/together.js');
+  const { default: push } = await import('./api/push/index.js');
+  const { default: cron } = await import('./api/cron.js');
+  const join = async (username) => {
+    const res = await call(signup, { method: 'POST', body: { username, password: PW } });
+    return /diary_session=([^;]+)/.exec(res.headers['Set-Cookie'])[1];
+  };
+  const solo = await join('audit_solo');
+  const host = await join('audit_host');
+  await call(together, { method: 'POST', token: solo, body: { action: 'item', kind: 'ledger', title: 'rent', amount: 1 } });
+  const { code } = (await call(invite, { method: 'POST', token: host })).body;
+  r = await call(invite, { method: 'PUT', token: solo, body: { code } });
+  ok('join: a calendar holding only Us-tab records is not dropped', r.status === 409 && r.body.error === 'error.hasOwnCalendar', r);
+
+  const png = 'iVBORw0KGgo=';
+  const { default: photosCreate } = await import('./api/photos/index.js');
+  const upload = async (tok) => (await call(photosCreate, { method: 'POST', token: tok, body: { mime: 'image/png', data: png, purpose: 'diary' } })).body.id;
+  const theirs = await upload(solo);
+  r = await call(together, { method: 'POST', token: host, body: { action: 'item', kind: 'diary', photoId: theirs } });
+  ok("together: another calendar's photo cannot be attached", r.status === 400, r);
+  const first = await upload(host);
+  const second = await upload(host);
+  r = await call(together, { method: 'POST', token: host, body: { action: 'item', kind: 'diary', photoId: first } });
+  const entry = r.body.items.find((i) => i.photoId === first);
+  r = await call(together, { method: 'PATCH', token: host, body: { action: 'item', id: entry.id, photoId: theirs } });
+  ok("together: nor swapped in by an edit", r.status === 400, r);
+  await call(together, { method: 'PATCH', token: host, body: { action: 'item', id: entry.id, photoId: second } });
+  const left = (await pg.query('select id from photos where id = any($1::uuid[])', [[first, second]])).rows.map((x) => x.id);
+  ok('together: a replaced diary photo is removed, the new one kept', left.length === 1 && left[0] === second, left);
+
+  r = await call(eventsCreate, { method: 'POST', token: host, headers: { 'sec-fetch-site': 'cross-site' }, body: { title: 'x', date: '2026-12-24' } });
+  ok('a write sent from another site is refused', r.status === 403, r);
+  r = await call(eventsCreate, { method: 'POST', token: host, headers: { 'sec-fetch-site': 'same-origin' }, body: { title: 'x', date: '2026-12-24' } });
+  ok('the app itself still writes', r.status === 201, r);
+
+  r = await call(cron, { query: { key: '\u00e9'.repeat(String(process.env.CRON_SECRET || (await pg.query("select value from app_meta where name = 'cron_secret'")).rows[0].value).length) } });
+  ok('cron: a non-ascii key is simply refused', r.status === 401, r);
+
+  for (let i = 0; i < 23; i++) {
+    await call(push, { method: 'POST', token: host, body: { platform: 'android', token: 'audit-device-token-' + String(i).padStart(4, '0') } });
+  }
+  await call(push, { method: 'POST', token: host, body: { platform: 'android', token: 'audit-device-token-0005' } });
+  const subs = (await pg.query("select endpoint from push_subs where endpoint like 'audit-device-token-%'")).rows.map((x) => x.endpoint);
+  ok('push: one seat keeps at most 20 devices, including the one just registered', subs.length === 20 && subs.includes('audit-device-token-0005'), subs.length);
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

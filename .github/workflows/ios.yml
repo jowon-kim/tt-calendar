@@ -18,6 +18,10 @@ on:
   push:
     tags: ['v*']
 
+# The job only needs to read the code
+permissions:
+  contents: read
+
 jobs:
   testflight:
     # 스토어는 최신 SDK로 빌드한 앱만 받습니다. 러너의 기본 Xcode가 모자라면 아래 xcode-select 줄로 고르세요

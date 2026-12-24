@@ -19,6 +19,10 @@ on:
   push:
     tags: ['v*']
 
+# The job only needs to read the code
+permissions:
+  contents: read
+
 jobs:
   bundle:
     runs-on: ubuntu-latest
